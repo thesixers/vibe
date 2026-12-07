@@ -1,6 +1,6 @@
 # Vibe Documentation
 
-Welcome to the full Vibe documentation. Vibe is a high-performance, minimal Node.js HTTP framework with zero dependencies and a clean ergonomic API.
+Welcome to the full Vibe documentation. Vibe is a lightweight Node.js HTTP framework with a clean ergonomic API and minimal dependencies (`busboy` for multipart file uploads).
 
 ## Pages
 
@@ -24,3 +24,5 @@ Welcome to the full Vibe documentation. Vibe is a high-performance, minimal Node
 | [Rate Limiting](./rate-limiting.md)               | Built-in sliding window rate limiter             |
 | [CORS](./cors.md)                                 | Built-in cross-origin resource sharing helper    |
 | [Clustering](./clustering.md)                     | Multi-process scaling with the cluster API       |
+| [Benchmarks](./benchmarks.md)                     | Reproducible performance methodology             |
+| [Release Checklist](./release-checklist.md)       | v4.x production-preview packaging checklist      |

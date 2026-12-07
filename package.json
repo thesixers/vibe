@@ -1,6 +1,6 @@
 {
   "name": "vibe-gx",
-  "version": "4.3.0",
+  "version": "4.3.1",
   "description": "A lightweight, high-performance Node.js web framework.",
   "type": "module",
   "main": "vibe.js",
@@ -20,9 +20,11 @@
   ],
   "scripts": {
     "build": "esbuild vibe.js --bundle --platform=node --format=cjs --outfile=dist/vibe.cjs --packages=external",
-    "test": "node tests/unit.test.js && node tests/live.test.js",
-    "test:all": "node tests/unit.test.js && node tests/live.test.js && node tests/scalability.test.js",
-    "benchmark": "node tests/full-benchmark.js",
+    "test": "npm run test:unit && npm run test:integration",
+    "test:unit": "node tests/unit.test.js && node --test tests/routing-core.test.js tests/plugin-registration.test.js tests/parser-core.test.js tests/lifecycle-core.test.js tests/graceful-shutdown.test.js tests/multipart-core.test.js tests/public-contract.test.js tests/server-helper.test.js",
+    "test:integration": "node --test tests/integration.test.js",
+    "test:all": "npm test && node tests/scalability.test.js",
+    "benchmark": "node benchmarks/run.js",
     "start": "node server.js"
   },
   "keywords": [
@@ -46,6 +48,7 @@
     "node": ">=18"
   },
   "devDependencies": {
+    "@types/node": "^26.6.11",
     "esbuild": "^0.28.2"
   }
 }

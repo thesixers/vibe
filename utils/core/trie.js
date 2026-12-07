@@ -115,6 +115,17 @@ export class RouteTrie {
     }
 
     const result = this._matchRecursive(root, segments, 0, params);
+
+    // The trie determines which route wins; the route's compiled regex then
+    // supplies parameter names. This matters when sibling routes use different
+    // names for the same dynamic position (for example :id and :slug).
+    if (result?.route.pathRegex) {
+      const regexResult = result.route.pathRegex.exec(path);
+      if (regexResult) {
+        result.params = regexResult.groups || {};
+      }
+    }
+
     return result;
   }
 

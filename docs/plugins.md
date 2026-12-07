@@ -27,7 +27,7 @@ app.register(
     api.get("/list", handler);
     api.post("/create", handler);
 
-    // Interceptors scoped to this plugin only
+    // Application-wide interceptor
     api.plugin(authMiddleware);
 
     // Nested plugins
@@ -57,22 +57,41 @@ app.register(
 );
 ```
 
-## Scoped Interceptors
+### Async plugins
 
-Middleware registered inside a plugin via `api.plugin()` only applies to routes within that plugin:
+Plugin prefixes are bound to the plugin API, not to shared global state. It is
+safe to register routes after `await`, nest async plugins, or start separate
+`app.register()` calls concurrently:
+
+```js
+await app.register(
+  async (api) => {
+    await connectToService();
+    api.get("/ready", () => ({ ready: true })); // GET /api/ready
+  },
+  { prefix: "/api" },
+);
+```
+
+`app.register()` resolves when its plugin function resolves, and rejects if the
+plugin throws or rejects.
+
+## Interceptors in Plugins
+
+`api.plugin()` registers an application-wide interceptor, just like
+`app.plugin()`. To scope middleware to a plugin's routes, attach it with each
+route's `intercept` option:
 
 ```js
 app.register(
   async (api) => {
-    api.plugin(requireAuth); // Only runs for routes in this plugin
-
-    api.get("/profile", (req) => req.user);
-    api.put("/profile", (req) => updateProfile(req.body));
+    api.get("/profile", { intercept: requireAuth }, (req) => req.user);
+    api.put("/profile", { intercept: requireAuth }, (req) => updateProfile(req.body));
   },
   { prefix: "/account" },
 );
 
-// This route is NOT protected by requireAuth
+// This route is NOT protected by requireAuth.
 app.get("/public", () => ({ open: true }));
 ```
 
@@ -126,10 +145,9 @@ A recommended pattern for larger codebases:
 ```js
 // routes/users.js
 export async function usersPlugin(api) {
-  api.plugin(requireAuth);
-  api.get("/", listUsers);
-  api.get("/:id", getUser);
-  api.post("/", createUser);
+  api.get("/", { intercept: requireAuth }, listUsers);
+  api.get("/:id", { intercept: requireAuth }, getUser);
+  api.post("/", { intercept: requireAuth }, createUser);
 }
 
 // routes/posts.js

@@ -42,7 +42,9 @@ app.log.error(new Error("DB connection failed"));
 
 ## Request-Level Logging (`req.log`)
 
-Inside a route handler, always use `req.log`. Every log line is automatically tagged with the request's unique UUID (`req.id`), so you can trace a full request lifecycle across multiple log lines:
+Inside a route handler, use `req.log`. Every log line is automatically tagged
+with the request ID (`req.id`), so you can trace a full request lifecycle
+across multiple log lines:
 
 ```js
 app.get("/checkout", async (req) => {

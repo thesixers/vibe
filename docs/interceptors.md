@@ -132,17 +132,16 @@ function requireAuth(req, res) {
 app.get("/me", { intercept: requireAuth }, (req) => req.user);
 ```
 
-## Plugin-Scoped Interceptors
+## Interceptors in Plugins
 
-Interceptors can be scoped inside a `register()` plugin so they only apply to that plugin's routes:
+`api.plugin()` is application-wide. Use a route-level `intercept` option when
+middleware should apply only to a plugin's routes:
 
 ```js
 app.register(
   async (api) => {
-    api.plugin(requireAuth); // only affects routes in this block
-
-    api.get("/profile", (req) => req.user);
-    api.get("/settings", (req) => ({ theme: "dark" }));
+    api.get("/profile", { intercept: requireAuth }, (req) => req.user);
+    api.get("/settings", { intercept: requireAuth }, (req) => ({ theme: "dark" }));
   },
   { prefix: "/account" },
 );

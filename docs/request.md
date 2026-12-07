@@ -8,9 +8,9 @@ Every route handler receives `req` as its first argument. Vibe extends the nativ
 | :------------ | :----------------------- | :------------------------------------------ |
 | `req.params`  | `Record<string, string>` | URL route parameters (`/users/:id`)         |
 | `req.query`   | `Record<string, string>` | Parsed query string (`?page=2`)             |
-| `req.body`    | `Record<string, any>`    | Parsed JSON or URL-encoded body             |
+| `req.body`    | `Record<string, any>`    | Parsed JSON or multipart form fields         |
 | `req.files`   | `UploadedFile[]`         | Uploaded files (multipart)                  |
-| `req.id`      | `string`                 | Auto-generated UUID for this request        |
+| `req.id`      | `number`                 | Auto-generated request identifier           |
 | `req.log`     | `LoggerAPI`              | Context-bound logger (tagged with `req.id`) |
 | `req.ip`      | `string`                 | Client IP address                           |
 | `req.cookies` | `Record<string, string>` | Parsed cookies from the `Cookie` header     |
@@ -43,7 +43,8 @@ app.get("/search", (req) => {
 
 ## Request Body (`req.body`)
 
-Automatically parsed for `POST`, `PUT`, and `PATCH` requests.
+Automatically parsed for `POST`, `PUT`, and `PATCH` requests when the content
+type is `application/json`.
 
 ### JSON Body
 
@@ -54,16 +55,6 @@ app.post("/users", (req) => {
 });
 // Content-Type: application/json
 // { "name": "Alice", "email": "alice@example.com" }
-```
-
-### URL-Encoded Form Body
-
-```js
-app.post("/login", (req) => {
-  const { username, password } = req.body;
-  // ...
-});
-// Content-Type: application/x-www-form-urlencoded
 ```
 
 ### Empty Body
@@ -83,11 +74,12 @@ app.post("/upload", { media: { dest: "uploads" } }, (req) => {
 
 ## Request ID (`req.id`)
 
-Every request is automatically assigned a UUID:
+Every request is assigned a monotonically increasing numeric ID (or a value
+returned by your `genReqId` function):
 
 ```js
 app.get("/info", (req) => {
-  console.log(req.id); // "c6772593-8fbc-4f82-927d-d9a793a8ff1e"
+  console.log(req.id); // 42
 });
 ```
 

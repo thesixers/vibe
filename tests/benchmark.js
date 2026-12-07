@@ -1,6 +1,10 @@
 /**
- * Vibe Framework Scalability Benchmark
- * Tests route matching performance at scale
+ * [SYNTHETIC MICROBENCHMARK] Vibe Route-Matching Microbenchmark
+ *
+ * Isolates in-memory `RouteTrie.match()` vs linear `PathToRegex`/`matchPath`
+ * across synthetic generated route tables without HTTP, socket, or parser overhead.
+ * For repeatable end-to-end HTTP workload benchmarks, run `npm run benchmark`
+ * (`benchmarks/run.js`) and see `docs/benchmarks.md`.
  */
 import { RouteTrie } from "../utils/core/trie.js";
 import { PathToRegex, matchPath } from "../utils/core/handler.js";
@@ -82,7 +86,8 @@ function benchmarkLinear(routes, testPaths) {
 }
 
 // Run benchmarks
-console.log("🔬 Vibe Framework Scalability Benchmark\n");
+console.log("[SYNTHETIC MICROBENCHMARK] In-memory RouteTrie vs Linear Regex Matching");
+console.log("Note: Synthetic routing microbenchmark only (no HTTP I/O). Use `npm run benchmark` for HTTP workloads.\n");
 console.log("=".repeat(70));
 console.log(
   `| ${"Routes".padEnd(8)} | ${"Trie (ms)".padEnd(12)} | ${"Linear (ms)".padEnd(12)} | ${"Speedup".padEnd(10)} | ${"Ops/sec (Trie)".padEnd(14)} |`,

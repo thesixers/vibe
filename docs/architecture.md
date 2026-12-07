@@ -8,7 +8,7 @@ A visual overview of how Vibe handles initialization, route registration, and in
 
 ### Initialization
 When `vibe()` is called, it sets up five internal data structures:
-- **RouteTrie** — tree structure for O(log n) dynamic route matching
+- **RouteTrie** — tree structure for segment-based dynamic route matching
 - **staticRoutes Map** — hash map for O(1) static route lookup
 - **routes[] array** — fallback linear list used below the threshold
 - **interceptors[]** — global middleware chain
@@ -18,13 +18,15 @@ When `vibe()` is called, it sets up five internal data structures:
 Every `app.get()`, `app.post()`, `app.register()` call feeds into `registerRoute()` which populates all three data structures simultaneously. `app.plugin()` pushes directly into the interceptors chain.
 
 ### Server Setup (`app.listen`)
-At startup, vibe checks `routeCount > 40`. If true, it uses **Trie matching O(log n)**. Otherwise **Linear matching O(n)**. This threshold switches automatically as your app grows.
+At startup, Vibe checks `routeCount > 40`. If true, it uses trie matching.
+Otherwise it uses linear matching. This threshold switches automatically as
+your app grows.
 
 ### Request Handling — Two Paths
 
 **Fast Path** (green) — Simple GET routes with no global interceptors:
 1. Resolve `req.ip` (proxy-aware)
-2. Define lazy `req.id` / `req.log` (no UUID generated yet)
+2. Define lazy `req.id` / `req.log` (no request ID generated yet)
 3. Hit `staticRoutes.get()` in O(1)
 4. Run handler synchronously — zero async/await overhead
 

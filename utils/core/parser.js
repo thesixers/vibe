@@ -34,16 +34,7 @@ export default function bodyParser(req, res, media = {}, options = {}) {
       // SECURITY: Only allow file uploads if media config is explicitly set
       // This prevents attackers from uploading files to routes that don't expect them
       if (!media || Object.keys(media).length === 0) {
-        res.writeHead(400, { "content-type": "application/json" });
-        res.end(
-          JSON.stringify({
-            error: "Bad Request",
-            message: "File uploads not allowed on this route",
-          }),
-        );
-        return reject(
-          new Error("File upload attempted without media configuration"),
-        );
+        return reject(new Error("File uploads not allowed on this route"));
       }
       parseMultipart(req, res, media, options, resolve, reject);
       return;
@@ -65,32 +56,53 @@ export default function bodyParser(req, res, media = {}, options = {}) {
  */
 function parseMultipart(req, res, media, options, resolve, reject) {
   let bb;
-  let fileError = null;
   const streaming = media.streaming === true;
   let pendingWrites = 0;
   let busboyFinished = false;
-  let alreadyRejected = false;
+  let settled = false;
+  const activeWrites = new Map();
+  const createdFiles = new Set();
 
-  // Helper to reject immediately (for errors that shouldn't wait)
+  const removeFile = (filePath, attempts = 4) => {
+    fs.unlink(filePath, () => {
+      // A write stream can create its path just after an early unlink attempt.
+      // Briefly retry existence checks to cover that open/create race.
+      if (attempts <= 0) return;
+      setTimeout(() => {
+        fs.access(filePath, fs.constants.F_OK, (accessErr) => {
+          if (!accessErr) removeFile(filePath, attempts - 1);
+        });
+      }, 5).unref();
+    });
+  };
+
+  const cleanupFiles = () => {
+    for (const filePath of createdFiles) removeFile(filePath);
+    for (const { file, writeStream, filePath } of activeWrites.values()) {
+      file.unpipe(writeStream);
+      // createWriteStream may not have opened the file yet. Retry deletion
+      // after close so a delayed open cannot leave a partial upload behind.
+      writeStream.once("close", () => removeFile(filePath));
+      writeStream.destroy();
+      file.resume();
+      removeFile(filePath);
+    }
+    activeWrites.clear();
+  };
+
   const rejectNow = (err) => {
-    if (alreadyRejected) return;
-    alreadyRejected = true;
-    // Unpipe to stop processing more data
+    if (settled) return;
+    settled = true;
+    cleanupFiles();
     req.unpipe(bb);
-    // Drain the request to prevent hanging
     req.resume();
     reject(err);
   };
 
-  // Helper to check if we're done (for normal completion)
   const checkComplete = () => {
-    if (alreadyRejected) return;
-    if (busboyFinished && pendingWrites === 0) {
-      if (fileError) {
-        reject(fileError);
-      } else {
-        resolve();
-      }
+    if (!settled && busboyFinished && pendingWrites === 0) {
+      settled = true;
+      resolve();
     }
   };
 
@@ -103,7 +115,7 @@ function parseMultipart(req, res, media, options, resolve, reject) {
     });
   } catch (err) {
     options.logger?.error(err, "[VIBE] Busboy init failed");
-    return resolve();
+    return rejectNow(new Error("Invalid multipart request"));
   }
 
   bb.on("field", (name, value) => {
@@ -113,6 +125,7 @@ function parseMultipart(req, res, media, options, resolve, reject) {
   bb.on("file", (name, file, info) => {
     const { filename, mimeType } = info;
     if (!filename) return file.resume();
+    if (settled) return file.resume();
 
     // File type validation - support wildcards like "image/*"
     if (media.allowedTypes && Array.isArray(media.allowedTypes)) {
@@ -155,18 +168,16 @@ function parseMultipart(req, res, media, options, resolve, reject) {
         { dest, publicFolder: options.publicFolder },
         "[VIBE] Attempted upload outside public folder, skipping",
       );
-      pendingWrites--;
-      checkComplete();
-      return file.resume();
+      file.resume();
+      return rejectNow(new Error("Upload destination escapes public folder"));
     }
 
     try {
       if (!fs.existsSync(dest)) fs.mkdirSync(dest, { recursive: true });
     } catch (err) {
       options.logger?.error(err, "[VIBE] Failed to create upload folder");
-      pendingWrites--;
-      checkComplete();
-      return file.resume();
+      file.resume();
+      return rejectNow(new Error("Unable to create upload destination"));
     }
 
     const ext =
@@ -179,6 +190,7 @@ function parseMultipart(req, res, media, options, resolve, reject) {
     const filePath = path.join(dest, safeName);
 
     const writeStream = fs.createWriteStream(filePath);
+    activeWrites.set(filePath, { file, writeStream, filePath });
     let size = 0;
     let truncated = false;
 
@@ -191,32 +203,26 @@ function parseMultipart(req, res, media, options, resolve, reject) {
         `File '${filename}' exceeds max size of ${media.maxSize || 10 * 1024 * 1024} bytes`,
       );
       file.unpipe(writeStream);
-      writeStream.end();
+      writeStream.destroy();
       file.resume();
-      // Clean up partial file and reject immediately
-      fs.unlink(filePath, () => {
-        pendingWrites--;
-      });
-      // Reject NOW - don't wait for busboy to finish
+      removeFile(filePath);
       rejectNow(err);
     });
 
     file.on("error", (err) => {
       options.logger?.error(err, "[VIBE] File stream error");
-      writeStream.end();
-      pendingWrites--;
-      checkComplete();
+      rejectNow(err);
     });
 
     writeStream.on("error", (err) => {
       options.logger?.error(err, "[VIBE] Write stream error");
-      file.resume();
-      pendingWrites--;
-      checkComplete();
+      rejectNow(err);
     });
 
     writeStream.on("finish", () => {
+      activeWrites.delete(filePath);
       if (!truncated) {
+        createdFiles.add(filePath);
         req.files.push({
           filename: safeName,
           originalName: filename,
@@ -234,8 +240,7 @@ function parseMultipart(req, res, media, options, resolve, reject) {
 
   bb.on("error", (err) => {
     options.logger?.error(err, "[VIBE] Busboy error");
-    req.unpipe(bb);
-    reject(err);
+    rejectNow(err);
   });
 
   bb.on("finish", () => {
@@ -264,26 +269,44 @@ function parseJson(req, res, media, options, resolve, reject) {
 
   // BUFFERING MODE: Collect and parse
   let body = "";
+  let received = 0;
+  let settled = false;
+
+  const fail = (err) => {
+    if (settled) return;
+    settled = true;
+    // Keep consuming the request so the socket can be reused, but do not try
+    // to parse or respond a second time after the framework error handler.
+    req.resume();
+    reject(err);
+  };
 
   req.on("data", (chunk) => {
-    body += chunk;
-    if (body.length > limit) {
+    if (settled) return;
+    received += chunk.length;
+    if (received > limit) {
       options.logger?.warn(
-        { limit, received: body.length },
-        "[VIBE] JSON payload too large, destroying connection",
+        { limit, received },
+        "[VIBE] JSON payload too large",
       );
-      req.destroy();
+      fail(new Error(`JSON payload exceeds max size of ${limit} bytes`));
+      return;
     }
+    body += chunk;
   });
 
   req.on("end", () => {
+    if (settled) return;
     try {
       req.body = JSON.parse(body || "{}");
+      settled = true;
+      resolve();
     } catch {
-      req.body = {};
+      fail(new Error("Invalid JSON body"));
     }
-    resolve();
   });
+
+  req.on("error", (err) => fail(err));
 }
 
 /**

@@ -53,6 +53,20 @@ app.get("/posts/:postId/comments/:commentId", (req) => {
 });
 ```
 
+## Matching Rules
+
+Routes match the complete pathname exactly. `/users` and `/users/` are
+different paths. Query strings are excluded before matching.
+
+When more than one dynamic route could match, Vibe uses the same precedence at
+every route-table size: a literal segment wins over a parameter, and a
+parameter wins over a wildcard. This means `/users/me` wins over `/users/:id`,
+which wins over `/users/*`.
+
+Characters in literal route segments are treated literally, so a route such as
+`/v1.0/status` matches a dot rather than any character. Registering the same
+method and path again replaces its prior handler.
+
 ## Query Parameters
 
 Query strings (`?key=value`) are lazily parsed and available on `req.query`:
@@ -71,7 +85,7 @@ Use `*` to match any remaining path segment:
 
 ```js
 app.get("/files/*", (req) => {
-  return { path: req.url };
+  return { path: req.params.wildcard };
 });
 // Matches: /files/images/avatar.png
 ```

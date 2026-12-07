@@ -1,6 +1,60 @@
 # Vibe Framework Releases
 
-## v4.1.3 (Latest)
+## v4.3.1 (v4.x Production Preview)
+
+> **Maturity:** `v4.x production preview` — Core routing, parsing, plugin scoping,
+> graceful shutdown, TypeScript declarations, and HTTP integration tests are in
+> place for early-adopter evaluation. Vibe keeps the `production preview` label
+> until it accumulates sustained external production feedback.
+
+### Highlights & Correctness Hardening
+
+- **Dual ESM + CommonJS Bundle Refresh:** Rebuilt `dist/vibe.cjs` (`esbuild`) so both `import vibe from "vibe-gx"` and `require("vibe-gx")` receive all `4.3.1` hardening fixes alongside updated TypeScript definitions (`vibe.d.ts`).
+- **Routing Parity & Precedence:**
+  - Escaped regex-significant characters in literal route segments (`PathToRegex`), so paths like `/v1.0` match literally under the linear matcher.
+  - Aligned wildcard parameter naming (`wildcard`) and dynamic route specificity/precedence (static > parameter > wildcard, most recently registered equivalent dynamic route wins) across both linear and `RouteTrie` matchers.
+  - Duplicate `listen()` calls no longer register duplicate static-folder routes or mutate the route table on invalid `listen()` arguments.
+- **Scoped Async Plugins:** `app.register()` now isolates prefix context per registration scope so async plugins with `await` retain their prefix without leaking into concurrent registrations, and rejected plugins do not corrupt subsequent route registrations.
+- **Deterministic Body Parsing & Upload Cleanup:**
+  - `maxJsonSize` is measured in UTF-8 bytes and returns deterministic `413 Payload Too Large` (or `400 Bad Request` on malformed JSON) without leaving hanging requests.
+  - Multipart uploads reject disallowed MIME types (`415`) before writing files, clean up partial files on oversized (`413`) or failed uploads, and block destination paths that escape the configured public folder (`400`).
+- **Lifecycle & Shutdown Ownership:**
+  - Removed module-level `uncaughtException` / `unhandledRejection` hijacking and hidden `process.exit()` calls from framework code.
+  - Added idempotent graceful shutdown (`gracefulShutdown` config, default `true`) via `utils/core/lifecycle.js` that cleans up signal listeners when servers close.
+  - `app.listen()` returns the underlying `http.Server` instance so callers and tests can bind port `0`, inspect errors, and `close()` deterministically.
+
+### Authoritative Tests & Public Contract Alignment
+
+- Added `node --test` unit and real localhost HTTP integration suites (`npm test`, `npm run test:unit`, `npm run test:integration`, `npm run test:all`) using ephemeral port `0` via `tests/helpers/server.js`.
+- Reconciled `vibe.d.ts` and `docs/` with runtime behavior (including lazy incrementing numeric `req.id` by default, `maxJsonSize`, `gracefulShutdown`, `busboy` dependency disclosure, and `app.logRoutes()` return value).
+
+### Reproducible Benchmarks & Scoped Claims
+
+- Replaced unpinned single-run default benchmark script with `benchmarks/run.js` (`npm run benchmark`), featuring warm-up passes, multiple samples, median RPS, `p50`/`p95`/`p99` latencies, error counts, and full environment/dependency/git metadata in console and `--json` reports.
+- Added scenarios for static `GET`, dynamic params, `JSON POST`, route middleware, `404`, `500` error route, 55-route trie table, and mixed multi-route workloads.
+- Labeled `tests/benchmark.js` as a synthetic in-memory microbenchmark and removed the legacy unpinned comparison and standalone test scripts from `tests/`.
+- Updated `README.md` to reference specific benchmark scenarios rather than universal superiority claims.
+
+### Compatibility & Known Limitations
+
+- **Node.js:** Requires `Node >= 18` (`package.json` `engines`); benchmarked and tested on `Node 22.23.1` (`.nvmrc`).
+- **Operating Systems:** Tested on Linux; pure Node/JS runtime with `busboy` (`^1.6.0`) for multipart parsing.
+- **Semver Policy (v4.x Preview):** Public API breaking changes are avoided within `v4.x` unless documented in release notes; pre-1.0-style stabilization fixes may tighten invalid-input error paths.
+- **Known Limitations / Caveats:**
+  - `HEAD` requests do not automatically fall back to `GET` handlers unless a `HEAD` route is registered.
+  - Proxy IP resolution reads `x-forwarded-for` / `x-real-ip` directly without a trusted-proxy allowlist; ensure your edge proxy strips spoofed headers.
+  - `vibe.d.ts` should be validated with `tsc --noEmit` in CI/consumer projects (verified with `tsc` + `@types/node`; see [Release Checklist](./docs/release-checklist.md)).
+
+### Earlier v4.2.x–v4.3.0 Milestones
+
+- **v4.3.0:** Added dual ESM + CommonJS (`dist/vibe.cjs`) package support via `esbuild`.
+- **v4.2.2–v4.2.3:** Exposed the `http.Server` instance from `app.listen()`.
+- **v4.2.1:** Optimized memory allocations, lazy request getters, and route matching.
+- **v4.2.0:** Added built-in cookie parsing (`req.cookies`) and cookie helpers (`res.setCookie()`, `res.clearCookie()`), plus logger API consistency fixes.
+
+---
+
+## v4.1.3
 
 **Bug Fixes & Breaking Changes**
 

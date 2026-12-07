@@ -3,6 +3,7 @@ import { error, getNetworkIP, handleError, isSendAble } from "./handler.js";
 import bodyParser from "./parser.js";
 import { installResponseMethods, initResponse } from "./response.js";
 import { parseQuery } from "../native.js";
+import { registerGracefulShutdown } from "./lifecycle.js";
 
 // Pre-allocated headers (frozen for V8 optimization)
 const JSON_HEADERS = { "content-type": "application/json" };
@@ -127,15 +128,47 @@ function server(options, port, host, callback) {
 
   // Linear route matching (inlined for speed)
   function linearMatch(method, url) {
+    let bestMatch = null;
+    let bestPriority = null;
+
     for (let i = 0, len = routes.length; i < len; i++) {
       const route = routes[i];
       if (route.method !== method || route.isStatic) continue;
       const result = route.pathRegex.exec(url);
       if (result) {
-        return { route, params: result.groups || EMPTY_PARAMS };
+        const priority = route._matchPriority || EMPTY_PARAMS;
+        let isMoreSpecific = bestMatch === null;
+
+        if (!isMoreSpecific) {
+          for (let j = 0; j < priority.length; j++) {
+            if (priority[j] === bestPriority[j]) continue;
+            isMoreSpecific = priority[j] > bestPriority[j];
+            break;
+          }
+
+          // Equal priorities describe the same dynamic route shape. The trie
+          // keeps the most recently registered endpoint, so the linear matcher
+          // must do the same.
+          if (!isMoreSpecific && priority.length === bestPriority.length) {
+            let prioritiesEqual = true;
+            for (let j = 0; j < priority.length; j++) {
+              if (priority[j] !== bestPriority[j]) {
+                prioritiesEqual = false;
+                break;
+              }
+            }
+            isMoreSpecific = prioritiesEqual;
+          }
+        }
+
+        if (isMoreSpecific) {
+          bestMatch = { route, params: result.groups || EMPTY_PARAMS };
+          bestPriority = priority;
+        }
       }
     }
-    return null;
+
+    return bestMatch;
   }
 
   // Main request handler - ULTRA OPTIMIZED
@@ -350,8 +383,14 @@ function server(options, port, host, callback) {
 
   const vibe_server = http.createServer(reqListener);
 
+  if (options.gracefulShutdown) {
+    registerGracefulShutdown(vibe_server);
+  }
+
   vibe_server.listen(port, mainHost, () => {
-    getNetworkIP(mainHost, port);
+    const address = vibe_server.address();
+    const boundPort = typeof address === "object" && address ? address.port : port;
+    getNetworkIP(mainHost, boundPort);
 
     const strategy = useTrieMatching ? "Trie (O(log n))" : "Linear (O(n))";
     options.logger.info(
@@ -370,27 +409,9 @@ function server(options, port, host, callback) {
   vibe_server.on("error", (err) => {
     if (err.code === "EADDRINUSE") {
       error(`Port ${port} is already in use! \n${err.message}`);
-      process.exit(1);
     } else {
       error(`Server error: \n${err.message}`);
     }
-  });
-
-  // Graceful shutdown support for node --watch, nodemon, and cluster mode
-  const shutdown = () => {
-    // vibe_server.close stops accepting new connections
-    // Existing keep-alive connections will still prevent instant exit,
-    // so we force an exit if it takes longer than 3 seconds.
-    vibe_server.close(() => {
-      process.exit(0);
-    });
-    setTimeout(() => process.exit(0), 3000).unref();
-  };
-
-  process.on("SIGTERM", shutdown);
-  process.on("SIGINT", shutdown);
-  process.on("message", (msg) => {
-    if (msg === "shutdown") shutdown();
   });
 
   return vibe_server;

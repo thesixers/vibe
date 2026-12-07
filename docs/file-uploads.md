@@ -1,6 +1,8 @@
 # File Uploads
 
-Vibe handles multipart file uploads with built-in parsing, size limits, and MIME type validation — no external package needed.
+Vibe handles multipart file uploads with built-in integration, size limits, and
+MIME type validation. Multipart parsing uses the `busboy` package included with
+Vibe.
 
 ## Basic Upload
 
@@ -98,6 +100,10 @@ app.post(
 
 If the file type is not allowed, Vibe returns `415 Unsupported Media Type`.
 
+If parsing fails, a destination cannot be created, or an upload would escape
+the configured public folder, Vibe rejects the request and removes files that
+were already written for that request.
+
 ## Mixed Body + File
 
 The form body fields are still accessible on `req.body` alongside `req.files`:
@@ -156,27 +162,5 @@ app.post(
     media: { dest: "private/data", public: false },
   },
   handler,
-);
-```
-
-## Streaming Large Files
-
-For very large files, enable streaming mode and handle chunks manually:
-
-```js
-app.post(
-  "/stream-upload",
-  {
-    media: { streaming: true },
-  },
-  (req) => {
-    return new Promise((resolve, reject) => {
-      req.on("file", (field, fileStream, info) => {
-        const dest = fs.createWriteStream(`./tmp/${info.filename}`);
-        fileStream.pipe(dest);
-        dest.on("finish", () => resolve({ saved: info.filename }));
-      });
-    });
-  },
 );
 ```

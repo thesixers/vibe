@@ -36,11 +36,16 @@ export function PathToRegex(path) {
     }
 
     if (segment === "*") {
-      pathRegex += "/(.*)";
+      // Keep wildcard params consistent with trie matching. A named capture
+      // also means linear and trie strategies expose the same req.params.
+      pathRegex += "/(?<wildcard>.*)";
       continue;
     }
 
-    pathRegex += `/${segment}`;
+    // Route literals are literals, not regular-expression source. Without
+    // escaping, a path such as /v1.0 or /users+admins matches unintended URLs
+    // when the linear matcher is active.
+    pathRegex += `/${segment.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`;
   }
 
   pathRegex += "$";
@@ -124,6 +129,14 @@ export function handleError(error, req, res) {
     if (message.includes("exceeds max size")) {
       statusCode = 413;
       errorType = "Payload Too Large";
+    } else if (
+      message === "File uploads not allowed on this route" ||
+      message === "Invalid JSON body" ||
+      message === "Invalid multipart request" ||
+      message === "Upload destination escapes public folder"
+    ) {
+      statusCode = 400;
+      errorType = "Bad Request";
     } else if (message.includes("not allowed")) {
       statusCode = 415;
       errorType = "Unsupported Media Type";

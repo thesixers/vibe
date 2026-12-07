@@ -11,9 +11,9 @@ import { LRUCache, cacheMiddleware } from "vibe-gx";
 ## Quick Example
 
 ```js
-const cache = new LRUCache({ maxSize: 500, ttl: 60_000 }); // 500 entries, 60s TTL
+const cache = new LRUCache({ max: 500, ttl: 60_000 }); // 500 entries, 60s TTL
 
-app.get("/products", cacheMiddleware(cache), async () => {
+app.get("/products", { intercept: cacheMiddleware(cache) }, async () => {
   return await db.getAllProducts();
 });
 ```
@@ -24,7 +24,7 @@ The first request fetches from the database. Subsequent identical requests (same
 
 | Option    | Type     | Default | Description                                 |
 | :-------- | :------- | :------ | :------------------------------------------ |
-| `maxSize` | `number` | `1000`  | Maximum number of entries to hold in memory |
+| `max`     | `number` | `1000`  | Maximum number of entries to hold in memory |
 | `ttl`     | `number` | `60000` | Time-to-live in milliseconds                |
 
 ## `cacheMiddleware(cache)`
@@ -32,13 +32,13 @@ The first request fetches from the database. Subsequent identical requests (same
 Returns a Vibe interceptor function. Use it as a route-level interceptor:
 
 ```js
-const cache = new LRUCache({ maxSize: 200, ttl: 30_000 });
+const cache = new LRUCache({ max: 200, ttl: 30_000 });
 
 // Apply to a specific route
-app.get("/categories", cacheMiddleware(cache), fetchCategories);
+app.get("/categories", { intercept: cacheMiddleware(cache) }, fetchCategories);
 
 // Apply to multiple routes with the same cache instance
-app.get("/tags", cacheMiddleware(cache), fetchTags);
+app.get("/tags", { intercept: cacheMiddleware(cache) }, fetchTags);
 ```
 
 ## Cache Key
@@ -60,13 +60,13 @@ Different routes can have different cache sizes and TTLs:
 
 ```js
 // Heavy data — large cache, long TTL
-const productCache = new LRUCache({ maxSize: 1000, ttl: 5 * 60_000 });
+const productCache = new LRUCache({ max: 1000, ttl: 5 * 60_000 });
 
 // User-specific data — smaller cache, short TTL
-const userCache = new LRUCache({ maxSize: 100, ttl: 10_000 });
+const userCache = new LRUCache({ max: 100, ttl: 10_000 });
 
-app.get("/products", cacheMiddleware(productCache), fetchProducts);
-app.get("/me", { intercept: requireAuth }, cacheMiddleware(userCache), fetchMe);
+app.get("/products", { intercept: cacheMiddleware(productCache) }, fetchProducts);
+app.get("/me", { intercept: [requireAuth, cacheMiddleware(userCache)] }, fetchMe);
 ```
 
 ## Global Cache
@@ -74,7 +74,7 @@ app.get("/me", { intercept: requireAuth }, cacheMiddleware(userCache), fetchMe);
 Apply the same cache to all routes via a global interceptor:
 
 ```js
-const globalCache = new LRUCache({ maxSize: 2000, ttl: 30_000 });
+const globalCache = new LRUCache({ max: 2000, ttl: 30_000 });
 
 app.plugin(cacheMiddleware(globalCache)); // applies to every GET route
 ```
@@ -97,7 +97,7 @@ function conditionalCache(cache) {
 Access the `LRUCache` instance directly to manage entries:
 
 ```js
-const cache = new LRUCache({ maxSize: 500, ttl: 60_000 });
+const cache = new LRUCache({ max: 500, ttl: 60_000 });
 
 // Invalidate cache after a write operation
 app.post("/products", async (req) => {

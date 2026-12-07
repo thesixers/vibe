@@ -2,7 +2,7 @@
 
 /// <reference types="node" />
 
-import { IncomingMessage, ServerResponse } from "http";
+import { IncomingMessage, Server, ServerResponse } from "http";
 
 // ==========================================
 // Core Data Structures
@@ -47,8 +47,6 @@ export interface MediaOptions {
    * @example ["image/jpeg", "image/png", "application/pdf"]
    */
   allowedTypes?: string[];
-  /** Enable streaming mode for large files. Use req.on('file', ...) */
-  streaming?: boolean;
 }
 
 /**
@@ -239,6 +237,12 @@ export interface LoggerAPI {
 export interface VibeConfig {
   /** Configuration for the native Vibe terminal logger */
   logger?: LoggerConfig | boolean;
+  /** Maximum JSON request-body size in bytes. Default: 1,000,000 */
+  maxJsonSize?: number;
+  /** Custom generator for request IDs. Defaults to an incrementing number. */
+  genReqId?: (req: IncomingMessage) => string | number;
+  /** Close active Vibe servers on SIGINT/SIGTERM without forcing process exit. Default: true. */
+  gracefulShutdown?: boolean;
 }
 
 // ==========================================
@@ -261,8 +265,8 @@ export interface VibeRequest extends IncomingMessage {
   ip?: string;
   /** Parsed cookies from the Cookie header (lazily evaluated on first access) */
   cookies: Record<string, string>;
-  /** Automatically generated UUID for the request lifecycle */
-  id: string;
+  /** Automatically generated incrementing ID, or a custom generated value */
+  id: string | number;
   /** Context-bound logger automatically stamped with the req.id constraint */
   log: LoggerAPI;
   /** Custom properties added via decorateRequest */
@@ -326,10 +330,7 @@ export interface VibeResponse extends ServerResponse {
 // ==========================================
 
 /** Route handler function */
-export type Handler = (
-  req: VibeRequest,
-  res: VibeResponse,
-) => void | Promise<void> | object | string | number;
+export type Handler = (req: VibeRequest, res: VibeResponse) => unknown | Promise<unknown>;
 
 /** Middleware/interceptor function */
 export type Interceptor = (
@@ -450,7 +451,7 @@ export interface RouteRegistrar {
    * @param path - Route path (e.g., "/users/:id")
    * @param handler - Handler function, string, number, or object
    */
-  (path: string, handler: Handler | string | number | object): void;
+  (path: string, handler: Handler | string | number | boolean | object): void;
 
   /**
    * Register a route with options and handler.
@@ -461,7 +462,7 @@ export interface RouteRegistrar {
   (
     path: string,
     options: RouteOptions,
-    handler: Handler | string | number | object,
+    handler: Handler | string | number | boolean | object,
   ): void;
 }
 
@@ -508,11 +509,11 @@ export interface VibeApp extends RouterAPI {
    * @param host Optional host (e.g. '0.0.0.0' or 'localhost')
    * @param callback Optional callback when server starts
    */
-  listen(port: number | string, host?: string, callback?: () => void): void;
-  listen(port: number | string, callback?: () => void): void;
+  listen(port: number | string, host?: string, callback?: () => void): Server;
+  listen(port: number | string, callback?: () => void): Server;
 
   /** Logs all registered routes */
-  logRoutes: () => void;
+  logRoutes: () => Array<{ method: string; path: string }>;
 
   /** Configure folder for static files (default: "public") */
   setPublicFolder: (foldername: string) => void;
@@ -744,14 +745,9 @@ export function getWorkerCount(): number;
 // ==========================================
 
 /**
- * Parse JSON stream (line-delimited JSON)
+ * Parse a JSON stream into a JavaScript value.
  */
-export function parseJsonStream(
-  stream: NodeJS.ReadableStream,
-  onData: (data: any) => void,
-  onEnd?: () => void,
-  onError?: (err: Error) => void,
-): void;
+export function parseJsonStream(stream: NodeJS.ReadableStream): Promise<any>;
 
 // ==========================================
 // Rate Limiting
@@ -865,4 +861,3 @@ export function cors(options?: CorsOptions): Interceptor;
 export function adapt(
   mw: (req: any, res: any, next: (err?: any) => void) => void,
 ): Interceptor;
-

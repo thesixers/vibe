@@ -112,10 +112,10 @@ function PathToRegex(path3) {
       continue;
     }
     if (segment === "*") {
-      pathRegex += "/(.*)";
+      pathRegex += "/(?<wildcard>.*)";
       continue;
     }
-    pathRegex += `/${segment}`;
+    pathRegex += `/${segment.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`;
   }
   pathRegex += "$";
   pathRegex = new RegExp(pathRegex);
@@ -142,6 +142,9 @@ function handleError(error2, req, res) {
     if (message.includes("exceeds max size")) {
       statusCode = 413;
       errorType = "Payload Too Large";
+    } else if (message === "File uploads not allowed on this route" || message === "Invalid JSON body" || message === "Invalid multipart request" || message === "Upload destination escapes public folder") {
+      statusCode = 400;
+      errorType = "Bad Request";
     } else if (message.includes("not allowed")) {
       statusCode = 415;
       errorType = "Unsupported Media Type";
@@ -199,16 +202,7 @@ function bodyParser(req, res, media = {}, options = {}) {
     req.files ||= [];
     if (contentType.includes("multipart/form-data")) {
       if (!media || Object.keys(media).length === 0) {
-        res.writeHead(400, { "content-type": "application/json" });
-        res.end(
-          JSON.stringify({
-            error: "Bad Request",
-            message: "File uploads not allowed on this route"
-          })
-        );
-        return reject(
-          new Error("File upload attempted without media configuration")
-        );
+        return reject(new Error("File uploads not allowed on this route"));
       }
       parseMultipart(req, res, media, options, resolve, reject);
       return;
@@ -222,26 +216,45 @@ function bodyParser(req, res, media = {}, options = {}) {
 }
 function parseMultipart(req, res, media, options, resolve, reject) {
   let bb;
-  let fileError = null;
   const streaming = media.streaming === true;
   let pendingWrites = 0;
   let busboyFinished = false;
-  let alreadyRejected = false;
+  let settled = false;
+  const activeWrites = /* @__PURE__ */ new Map();
+  const createdFiles = /* @__PURE__ */ new Set();
+  const removeFile = (filePath, attempts = 4) => {
+    import_fs.default.unlink(filePath, () => {
+      if (attempts <= 0) return;
+      setTimeout(() => {
+        import_fs.default.access(filePath, import_fs.default.constants.F_OK, (accessErr) => {
+          if (!accessErr) removeFile(filePath, attempts - 1);
+        });
+      }, 5).unref();
+    });
+  };
+  const cleanupFiles = () => {
+    for (const filePath of createdFiles) removeFile(filePath);
+    for (const { file, writeStream, filePath } of activeWrites.values()) {
+      file.unpipe(writeStream);
+      writeStream.once("close", () => removeFile(filePath));
+      writeStream.destroy();
+      file.resume();
+      removeFile(filePath);
+    }
+    activeWrites.clear();
+  };
   const rejectNow = (err) => {
-    if (alreadyRejected) return;
-    alreadyRejected = true;
+    if (settled) return;
+    settled = true;
+    cleanupFiles();
     req.unpipe(bb);
     req.resume();
     reject(err);
   };
   const checkComplete = () => {
-    if (alreadyRejected) return;
-    if (busboyFinished && pendingWrites === 0) {
-      if (fileError) {
-        reject(fileError);
-      } else {
-        resolve();
-      }
+    if (!settled && busboyFinished && pendingWrites === 0) {
+      settled = true;
+      resolve();
     }
   };
   try {
@@ -253,7 +266,7 @@ function parseMultipart(req, res, media, options, resolve, reject) {
     });
   } catch (err) {
     options.logger?.error(err, "[VIBE] Busboy init failed");
-    return resolve();
+    return rejectNow(new Error("Invalid multipart request"));
   }
   bb.on("field", (name, value) => {
     req.body[name] = value;
@@ -261,6 +274,7 @@ function parseMultipart(req, res, media, options, resolve, reject) {
   bb.on("file", (name, file, info) => {
     const { filename, mimeType } = info;
     if (!filename) return file.resume();
+    if (settled) return file.resume();
     if (media.allowedTypes && Array.isArray(media.allowedTypes)) {
       const isAllowed = media.allowedTypes.some((allowed) => {
         if (allowed.endsWith("/*")) {
@@ -291,22 +305,21 @@ function parseMultipart(req, res, media, options, resolve, reject) {
         { dest, publicFolder: options.publicFolder },
         "[VIBE] Attempted upload outside public folder, skipping"
       );
-      pendingWrites--;
-      checkComplete();
-      return file.resume();
+      file.resume();
+      return rejectNow(new Error("Upload destination escapes public folder"));
     }
     try {
       if (!import_fs.default.existsSync(dest)) import_fs.default.mkdirSync(dest, { recursive: true });
     } catch (err) {
       options.logger?.error(err, "[VIBE] Failed to create upload folder");
-      pendingWrites--;
-      checkComplete();
-      return file.resume();
+      file.resume();
+      return rejectNow(new Error("Unable to create upload destination"));
     }
     const ext = import_path.default.extname(filename) || (mimeType?.includes("/") ? "." + mimeType.split("/")[1] : "");
     const safeName = `${import_path.default.basename(filename, ext)}-${import_crypto.default.randomBytes(3).toString("hex")}${ext}`;
     const filePath = import_path.default.join(dest, safeName);
     const writeStream = import_fs.default.createWriteStream(filePath);
+    activeWrites.set(filePath, { file, writeStream, filePath });
     let size = 0;
     let truncated = false;
     file.on("data", (d) => size += d.length);
@@ -316,27 +329,23 @@ function parseMultipart(req, res, media, options, resolve, reject) {
         `File '${filename}' exceeds max size of ${media.maxSize || 10 * 1024 * 1024} bytes`
       );
       file.unpipe(writeStream);
-      writeStream.end();
+      writeStream.destroy();
       file.resume();
-      import_fs.default.unlink(filePath, () => {
-        pendingWrites--;
-      });
+      removeFile(filePath);
       rejectNow(err);
     });
     file.on("error", (err) => {
       options.logger?.error(err, "[VIBE] File stream error");
-      writeStream.end();
-      pendingWrites--;
-      checkComplete();
+      rejectNow(err);
     });
     writeStream.on("error", (err) => {
       options.logger?.error(err, "[VIBE] Write stream error");
-      file.resume();
-      pendingWrites--;
-      checkComplete();
+      rejectNow(err);
     });
     writeStream.on("finish", () => {
+      activeWrites.delete(filePath);
       if (!truncated) {
+        createdFiles.add(filePath);
         req.files.push({
           filename: safeName,
           originalName: filename,
@@ -352,8 +361,7 @@ function parseMultipart(req, res, media, options, resolve, reject) {
   });
   bb.on("error", (err) => {
     options.logger?.error(err, "[VIBE] Busboy error");
-    req.unpipe(bb);
-    reject(err);
+    rejectNow(err);
   });
   bb.on("finish", () => {
     busboyFinished = true;
@@ -372,24 +380,38 @@ function parseJson(req, res, media, options, resolve, reject) {
     return;
   }
   let body = "";
+  let received = 0;
+  let settled = false;
+  const fail = (err) => {
+    if (settled) return;
+    settled = true;
+    req.resume();
+    reject(err);
+  };
   req.on("data", (chunk) => {
-    body += chunk;
-    if (body.length > limit) {
+    if (settled) return;
+    received += chunk.length;
+    if (received > limit) {
       options.logger?.warn(
-        { limit, received: body.length },
-        "[VIBE] JSON payload too large, destroying connection"
+        { limit, received },
+        "[VIBE] JSON payload too large"
       );
-      req.destroy();
+      fail(new Error(`JSON payload exceeds max size of ${limit} bytes`));
+      return;
     }
+    body += chunk;
   });
   req.on("end", () => {
+    if (settled) return;
     try {
       req.body = JSON.parse(body || "{}");
+      settled = true;
+      resolve();
     } catch {
-      req.body = {};
+      fail(new Error("Invalid JSON body"));
     }
-    resolve();
   });
+  req.on("error", (err) => fail(err));
 }
 async function parseJsonStream(stream) {
   return new Promise((resolve, reject) => {
@@ -732,6 +754,41 @@ function parseQuery(queryString) {
   return query;
 }
 
+// utils/core/lifecycle.js
+var servers = /* @__PURE__ */ new Set();
+var installed = false;
+function removeSignalHandlers() {
+  if (!installed) return;
+  process.removeListener("SIGINT", shutdown);
+  process.removeListener("SIGTERM", shutdown);
+  installed = false;
+}
+function unregisterServer(server2) {
+  servers.delete(server2);
+  if (servers.size === 0) removeSignalHandlers();
+}
+function shutdown() {
+  removeSignalHandlers();
+  for (const server2 of servers) {
+    if (!server2.listening || server2._vibeClosing) continue;
+    server2._vibeClosing = true;
+    server2.close(() => unregisterServer(server2));
+    server2.closeIdleConnections?.();
+  }
+}
+function registerGracefulShutdown(server2) {
+  servers.add(server2);
+  server2.once("close", () => unregisterServer(server2));
+  server2.once("error", () => {
+    if (!server2.listening) unregisterServer(server2);
+  });
+  if (!installed) {
+    installed = true;
+    process.on("SIGINT", shutdown);
+    process.on("SIGTERM", shutdown);
+  }
+}
+
 // utils/core/server.js
 var JSON_HEADERS = { "content-type": "application/json" };
 var TEXT_HEADERS = { "content-type": "text/plain" };
@@ -817,15 +874,39 @@ function server(options, port, host, callback) {
     return true;
   }
   function linearMatch(method, url) {
+    let bestMatch = null;
+    let bestPriority = null;
     for (let i = 0, len = routes.length; i < len; i++) {
       const route = routes[i];
       if (route.method !== method || route.isStatic) continue;
       const result = route.pathRegex.exec(url);
       if (result) {
-        return { route, params: result.groups || EMPTY_PARAMS };
+        const priority = route._matchPriority || EMPTY_PARAMS;
+        let isMoreSpecific = bestMatch === null;
+        if (!isMoreSpecific) {
+          for (let j = 0; j < priority.length; j++) {
+            if (priority[j] === bestPriority[j]) continue;
+            isMoreSpecific = priority[j] > bestPriority[j];
+            break;
+          }
+          if (!isMoreSpecific && priority.length === bestPriority.length) {
+            let prioritiesEqual = true;
+            for (let j = 0; j < priority.length; j++) {
+              if (priority[j] !== bestPriority[j]) {
+                prioritiesEqual = false;
+                break;
+              }
+            }
+            isMoreSpecific = prioritiesEqual;
+          }
+        }
+        if (isMoreSpecific) {
+          bestMatch = { route, params: result.groups || EMPTY_PARAMS };
+          bestPriority = priority;
+        }
       }
     }
-    return null;
+    return bestMatch;
   }
   function reqListener(req, res) {
     req._vibeLogger = options.logger;
@@ -979,8 +1060,13 @@ function server(options, port, host, callback) {
   let mainHost = host || "0.0.0.0";
   if (mainHost === "localhost") mainHost = "127.0.0.1";
   const vibe_server = import_http.default.createServer(reqListener);
+  if (options.gracefulShutdown) {
+    registerGracefulShutdown(vibe_server);
+  }
   vibe_server.listen(port, mainHost, () => {
-    getNetworkIP(mainHost, port);
+    const address = vibe_server.address();
+    const boundPort = typeof address === "object" && address ? address.port : port;
+    getNetworkIP(mainHost, boundPort);
     const strategy = useTrieMatching ? "Trie (O(log n))" : "Linear (O(n))";
     options.logger.info(
       {
@@ -997,22 +1083,10 @@ function server(options, port, host, callback) {
     if (err.code === "EADDRINUSE") {
       error(`Port ${port} is already in use! 
 ${err.message}`);
-      process.exit(1);
     } else {
       error(`Server error: 
 ${err.message}`);
     }
-  });
-  const shutdown = () => {
-    vibe_server.close(() => {
-      process.exit(0);
-    });
-    setTimeout(() => process.exit(0), 3e3).unref();
-  };
-  process.on("SIGTERM", shutdown);
-  process.on("SIGINT", shutdown);
-  process.on("message", (msg) => {
-    if (msg === "shutdown") shutdown();
   });
   return vibe_server;
 }
@@ -1172,6 +1246,12 @@ var RouteTrie = class {
       return null;
     }
     const result = this._matchRecursive(root, segments, 0, params);
+    if (result?.route.pathRegex) {
+      const regexResult = result.route.pathRegex.exec(path3);
+      if (regexResult) {
+        result.params = regexResult.groups || {};
+      }
+    }
     return result;
   }
   /**
@@ -2119,7 +2199,6 @@ function cors(opts = {}) {
 function pathToRegex(path3) {
   return PathToRegex(path3).pathRegex;
 }
-var _processListenersInstalled = false;
 var vibe = (config = {}) => {
   const trie = new RouteTrie();
   const routes = [];
@@ -2141,23 +2220,21 @@ var vibe = (config = {}) => {
     logger: appLogger,
     loggerConfig,
     errorHandler: handleError,
-    genReqId: config.genReqId
+    genReqId: config.genReqId,
+    maxJsonSize: config.maxJsonSize,
+    gracefulShutdown: config.gracefulShutdown !== false
   };
-  if (!_processListenersInstalled) {
-    _processListenersInstalled = true;
-    process.on("uncaughtException", (err) => {
-      appLogger.fatal(err, "Uncaught Exception crashed the server");
-      setTimeout(() => process.exit(1), 100);
-    });
-    process.on("unhandledRejection", (reason) => {
-      appLogger.fatal(
-        { err: reason },
-        "Unhandled Promise Rejection crashed the server"
-      );
-      setTimeout(() => process.exit(1), 100);
-    });
-  }
   function _addRoute(route) {
+    const existingIndex = routes.findIndex(
+      (existing) => existing.method === route.method && existing.path === route.path
+    );
+    if (existingIndex >= 0) {
+      routes[existingIndex] = route;
+      if (options.routeCount >= options.trieThreshold) {
+        trie.insert(route.method, route.path, route);
+      }
+      return;
+    }
     routes.push(route);
     options.routeCount++;
     if (options.routeCount === options.trieThreshold) {
@@ -2168,15 +2245,14 @@ var vibe = (config = {}) => {
       trie.insert(route.method, route.path, route);
     }
   }
-  let currentPrefix = "";
   const get = (p, a, b) => registerRoute("GET", p, a, b);
   const post = (p, a, b) => registerRoute("POST", p, a, b);
   const put = (p, a, b) => registerRoute("PUT", p, a, b);
   const del = (p, a, b) => registerRoute("DELETE", p, a, b);
   const patch = (p, a, b) => registerRoute("PATCH", p, a, b);
   const head = (p, a, b) => registerRoute("HEAD", p, a, b);
-  function registerRoute(method, path3, opts, handler) {
-    const fullPath = currentPrefix + path3;
+  function registerRoute(method, path3, opts, handler, prefix = "") {
+    const fullPath = prefix + path3;
     const route = {
       method,
       path: fullPath,
@@ -2218,17 +2294,7 @@ var vibe = (config = {}) => {
       route.isStatic = true;
       finalizeRoute(route);
       staticRoutes.set(method + "/", route);
-      const rootIdx = routes.findIndex(
-        (r) => r.path === "/" && r.method === method
-      );
-      if (rootIdx >= 0) {
-        routes[rootIdx] = route;
-        if (options.routeCount >= options.trieThreshold) {
-          trie.insert(method, "/", route);
-        }
-      } else {
-        _addRoute(route);
-      }
+      _addRoute(route);
       return;
     }
     if (handler !== void 0) {
@@ -2255,6 +2321,9 @@ var vibe = (config = {}) => {
     const isStatic = !fullPath.includes(":") && !fullPath.includes("*");
     route.isStatic = isStatic;
     route.pathRegex = isStatic ? null : pathToRegex(fullPath);
+    route._matchPriority = isStatic ? null : fullPath.split("/").filter(Boolean).map(
+      (segment) => segment === "*" ? 0 : segment.startsWith(":") ? 1 : 2
+    );
     finalizeRoute(route);
     if (isStatic) {
       staticRoutes.set(method + fullPath, route);
@@ -2283,7 +2352,6 @@ var vibe = (config = {}) => {
     return [adapt(intercept)];
   }
   function listen(port, host, callback) {
-    addStatic();
     if (port === void 0) {
       throw new Error("Port number is required to start the server");
     }
@@ -2296,32 +2364,37 @@ var vibe = (config = {}) => {
     } else {
       throw new Error("Port must be a number or numeric string");
     }
-    if (port < 1 || port > 65535) {
-      throw new Error("Port must be between 1 and 65535");
+    if (port < 0 || port > 65535) {
+      throw new Error("Port must be between 0 and 65535");
     }
     if (typeof host === "function") {
       callback = host;
       host = void 0;
     }
+    if (!options.staticRouteAdded) {
+      addStatic();
+      options.staticRouteAdded = true;
+    }
     return server_default(options, Number(port), host, callback);
   }
   async function register(fn, opts = {}) {
-    const previousPrefix = currentPrefix;
-    if (opts.prefix) {
-      currentPrefix = previousPrefix + opts.prefix;
-    }
+    return registerPlugin(fn, opts, "");
+  }
+  async function registerPlugin(fn, opts, parentPrefix) {
+    const prefix = parentPrefix + (opts.prefix || "");
+    const route = (method) => (path3, a, b) => registerRoute(method, path3, a, b, prefix);
     const scopedApp = {
-      get,
-      post,
-      put,
-      del,
-      patch,
-      head,
+      get: route("GET"),
+      post: route("POST"),
+      put: route("PUT"),
+      del: route("DELETE"),
+      patch: route("PATCH"),
+      head: route("HEAD"),
       plugin,
       decorate,
       decorateRequest,
       decorateReply,
-      register,
+      register: (nestedFn, nestedOpts = {}) => registerPlugin(nestedFn, nestedOpts, prefix),
       log: appLogger,
       // Structured logger (api.log.info / warn / error etc.)
       logger: appLogger,
@@ -2334,15 +2407,7 @@ var vibe = (config = {}) => {
       // Expose decorators
       ...options.decorators
     };
-    let result;
-    try {
-      result = fn(scopedApp, opts);
-    } finally {
-      currentPrefix = previousPrefix;
-    }
-    if (result && typeof result.then === "function") {
-      await result;
-    }
+    await fn(scopedApp, opts);
   }
   function include(prefixOrFunc, maybeFunc) {
     if (typeof prefixOrFunc === "function") {
@@ -2392,8 +2457,9 @@ var vibe = (config = {}) => {
     options.replyDecorators[name] = value;
   }
   function logRoutes() {
-    const routes2 = trie.getAllRoutes();
-    console.log(routes2);
+    const registeredRoutes = routes.map(({ method, path: path3 }) => ({ method, path: path3 }));
+    console.log(registeredRoutes);
+    return registeredRoutes;
   }
   const setPublicFolder = (foldername) => options.publicFolder = foldername || "public";
   function addStatic() {

@@ -101,6 +101,7 @@ function pathToRegex(path) {
  * @property {((data: any) => string) | null} serialize
  * @property {MediaOptions | null} media
  * @property {boolean} [isStatic]
+ * @property {number[] | null} [_matchPriority]
  * @property {number} [_handlerType]
  * @property {string | null} [_prebuilt]
  */
@@ -135,10 +136,6 @@ function pathToRegex(path) {
  * @param {Object|boolean} [config.logger] - Logger configuration
  * @returns {VibeApp}
  */
-// Guard to ensure process-level listeners are only registered once
-// across multiple vibe() instances (e.g. in test environments)
-let _processListenersInstalled = false;
-
 const vibe = (config = {}) => {
   // Route trie for O(log n) matching (used when routes > threshold)
   const trie = new RouteTrie();
@@ -176,29 +173,27 @@ const vibe = (config = {}) => {
     loggerConfig,
     errorHandler: handleError,
     genReqId: config.genReqId,
+    maxJsonSize: config.maxJsonSize,
+    gracefulShutdown: config.gracefulShutdown !== false,
   };
-
-  // Register global process listeners once only (prevents listener leak
-  // when vibe() is called multiple times e.g. in tests)
-  if (!_processListenersInstalled) {
-    _processListenersInstalled = true;
-
-    process.on("uncaughtException", (err) => {
-      appLogger.fatal(err, "Uncaught Exception crashed the server");
-      setTimeout(() => process.exit(1), 100);
-    });
-
-    process.on("unhandledRejection", (reason) => {
-      appLogger.fatal(
-        { err: reason },
-        "Unhandled Promise Rejection crashed the server",
-      );
-      setTimeout(() => process.exit(1), 100);
-    });
-  }
 
   // Helper for lazy trie insertion
   function _addRoute(route) {
+    // A later registration of the same method/path replaces the earlier one.
+    // This makes Map, linear, and trie matching agree on duplicate routes.
+    const existingIndex = routes.findIndex(
+      (existing) =>
+        existing.method === route.method && existing.path === route.path,
+    );
+
+    if (existingIndex >= 0) {
+      routes[existingIndex] = route;
+      if (options.routeCount >= options.trieThreshold) {
+        trie.insert(route.method, route.path, route);
+      }
+      return;
+    }
+
     routes.push(route);
     options.routeCount++;
     
@@ -212,9 +207,6 @@ const vibe = (config = {}) => {
       trie.insert(route.method, route.path, route);
     }
   }
-
-  // Current prefix for scoped routes (used in register)
-  let currentPrefix = "";
 
   /**
    * Route registration methods
@@ -233,9 +225,8 @@ const vibe = (config = {}) => {
    * @param {RouteOptions | Handler} opts
    * @param {Handler} [handler]
    */
-  function registerRoute(method, path, opts, handler) {
-    // Apply current prefix
-    const fullPath = currentPrefix + path;
+  function registerRoute(method, path, opts, handler, prefix = "") {
+    const fullPath = prefix + path;
 
     /** @type {VibeRoute} */
     const route = {
@@ -280,18 +271,7 @@ const vibe = (config = {}) => {
       route.isStatic = true;
       finalizeRoute(route);
       staticRoutes.set(method + "/", route);
-      // Update existing root route in routes array
-      const rootIdx = routes.findIndex(
-        (r) => r.path === "/" && r.method === method,
-      );
-      if (rootIdx >= 0) {
-        routes[rootIdx] = route;
-        if (options.routeCount >= options.trieThreshold) {
-          trie.insert(method, "/", route);
-        }
-      } else {
-        _addRoute(route);
-      }
+      _addRoute(route);
       return;
     }
 
@@ -323,6 +303,18 @@ const vibe = (config = {}) => {
 
     // Generate regex for linear matching (only if dynamic)
     route.pathRegex = isStatic ? null : pathToRegex(fullPath);
+
+    // Dynamic-route precedence is compared segment by segment when the app is
+    // below the trie threshold: static > parameter > wildcard. This mirrors
+    // RouteTrie._matchRecursive rather than registration order deciding it.
+    route._matchPriority = isStatic
+      ? null
+      : fullPath
+          .split("/")
+          .filter(Boolean)
+          .map((segment) =>
+            segment === "*" ? 0 : segment.startsWith(":") ? 1 : 2,
+          );
 
     // Pre-compute handler type for fast-path dispatch
     finalizeRoute(route);
@@ -376,8 +368,6 @@ const vibe = (config = {}) => {
    * @param {() => void} [callback] - Optional callback when server starts
    */
   function listen(port, host, callback) {
-    addStatic();
-
     // Check port type
     if (port === undefined) {
       throw new Error("Port number is required to start the server");
@@ -394,13 +384,18 @@ const vibe = (config = {}) => {
     }
 
     // Validate port range
-    if (port < 1 || port > 65535) {
-      throw new Error("Port must be between 1 and 65535");
+    if (port < 0 || port > 65535) {
+      throw new Error("Port must be between 0 and 65535");
     }
 
     if (typeof host === "function") {
       callback = host;
       host = undefined;
+    }
+
+    if (!options.staticRouteAdded) {
+      addStatic();
+      options.staticRouteAdded = true;
     }
 
     return server(options, Number(port), host, callback);
@@ -412,26 +407,34 @@ const vibe = (config = {}) => {
    * @param {RegisterOptions} [opts={}] - Plugin options
    */
   async function register(fn, opts = {}) {
-    const previousPrefix = currentPrefix;
+    return registerPlugin(fn, opts, "");
+  }
 
-    // Apply prefix if provided
-    if (opts.prefix) {
-      currentPrefix = previousPrefix + opts.prefix;
-    }
+  /**
+   * Registers a plugin against an immutable prefix-bound API. Unlike a shared
+   * mutable prefix, this stays correct after await and during concurrent calls.
+   * @param {PluginCallback} fn
+   * @param {RegisterOptions} opts
+   * @param {string} parentPrefix
+   */
+  async function registerPlugin(fn, opts, parentPrefix) {
+    const prefix = parentPrefix + (opts.prefix || "");
+    const route = (method) => (path, a, b) =>
+      registerRoute(method, path, a, b, prefix);
 
-    // Create a scoped app interface
     const scopedApp = {
-      get,
-      post,
-      put,
-      del,
-      patch,
-      head,
+      get: route("GET"),
+      post: route("POST"),
+      put: route("PUT"),
+      del: route("DELETE"),
+      patch: route("PATCH"),
+      head: route("HEAD"),
       plugin,
       decorate,
       decorateRequest,
       decorateReply,
-      register,
+      register: (nestedFn, nestedOpts = {}) =>
+        registerPlugin(nestedFn, nestedOpts, prefix),
       log: appLogger,        // Structured logger (api.log.info / warn / error etc.)
       logger: appLogger,     // Alias — consistent with root app.logger
       logLegacy: log,        // Legacy colorized string logger (api.logLegacy(msg, color))
@@ -440,26 +443,8 @@ const vibe = (config = {}) => {
       ...options.decorators,
     };
 
-    // Execute plugin — invoke fn() synchronously first so all route
-    // registrations that happen synchronously inside the plugin use the
-    // correct prefix.  Restore currentPrefix IMMEDIATELY after the call
-    // (before any await) so that concurrent un-awaited register() calls
-    // from the caller cannot inherit this plugin's prefix.
-    let result;
-    try {
-      result = fn(scopedApp, opts);
-    } finally {
-      // Restore prefix synchronously — this is the critical fix.
-      // If fn() is async its routes should already be registered
-      // synchronously at the top of the function; the await below is
-      // only needed to propagate rejections.
-      currentPrefix = previousPrefix;
-    }
-
-    // Await async plugins for error propagation only (prefix already restored)
-    if (result && typeof result.then === "function") {
-      await result;
-    }
+    // await naturally forwards rejected plugins to the register() caller.
+    await fn(scopedApp, opts);
   }
 
   /**
@@ -548,8 +533,9 @@ const vibe = (config = {}) => {
    * Logs all registered routes
    */
   function logRoutes() {
-    const routes = trie.getAllRoutes();
-    console.log(routes);
+    const registeredRoutes = routes.map(({ method, path }) => ({ method, path }));
+    console.log(registeredRoutes);
+    return registeredRoutes;
   }
 
   /**
@@ -647,4 +633,3 @@ export { Pool, createPool } from "./utils/scaling/pool.js";
 export { parseJsonStream } from "./utils/core/parser.js";
 export { rateLimit } from "./utils/scaling/rate-limit.js";
 export { cors } from "./utils/helpers/cors.js";
-
