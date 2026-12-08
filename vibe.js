@@ -175,6 +175,7 @@ const vibe = (config = {}) => {
     genReqId: config.genReqId,
     maxJsonSize: config.maxJsonSize,
     gracefulShutdown: config.gracefulShutdown !== false,
+    pendingRegistrations: new Set(),
   };
 
   // Helper for lazy trie insertion
@@ -406,18 +407,20 @@ const vibe = (config = {}) => {
    * @param {PluginCallback} fn - Plugin function
    * @param {RegisterOptions} [opts={}] - Plugin options
    */
-  async function register(fn, opts = {}) {
+  function register(fn, opts = {}) {
     return registerPlugin(fn, opts, "");
   }
 
   /**
    * Registers a plugin against an immutable prefix-bound API. Unlike a shared
    * mutable prefix, this stays correct after await and during concurrent calls.
+   * Tracks active registrations so app.listen() waits for async plugins even
+   * when callers omit `await` before app.register().
    * @param {PluginCallback} fn
    * @param {RegisterOptions} opts
    * @param {string} parentPrefix
    */
-  async function registerPlugin(fn, opts, parentPrefix) {
+  function registerPlugin(fn, opts, parentPrefix) {
     const prefix = parentPrefix + (opts.prefix || "");
     const route = (method) => (path, a, b) =>
       registerRoute(method, path, a, b, prefix);
@@ -443,8 +446,17 @@ const vibe = (config = {}) => {
       ...options.decorators,
     };
 
-    // await naturally forwards rejected plugins to the register() caller.
-    await fn(scopedApp, opts);
+    const registration = (async () => {
+      await fn(scopedApp, opts);
+    })();
+
+    options.pendingRegistrations.add(registration);
+    registration.then(
+      () => options.pendingRegistrations.delete(registration),
+      () => options.pendingRegistrations.delete(registration),
+    );
+
+    return registration;
   }
 
   /**

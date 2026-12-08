@@ -1,5 +1,15 @@
 # Vibe Framework Releases
 
+## v4.3.2 (v4.x Production Preview)
+
+**Bug Fixes & Developer Experience**
+
+- **[Fix] `app.listen()` Auto-Waits for `app.register()`:** `app.listen()` now awaits all pending top-level and nested `app.register()` plugin promises before building the request listener (`useTrieMatching`, `interceptors`, `decorators`) and binding the port—so `await` before `app.register()` is optional. Rejected un-awaited plugins emit `"error"` on the returned `http.Server` instead of starting with missing routes.
+- **[Fix] Deterministic Multipart Cleanup:** `parseMultipart()` now awaits active `WriteStream` `"close"` and `fs.unlink()` completion before rejecting on size-limit or stream errors, eliminating open/unlink races under load.
+- **[Tests & Docs] Boilerplate & Plugin Coverage:** Updated [docs/plugins.md](./docs/plugins.md), refreshed `dist/vibe.cjs`, and added HTTP integration coverage for un-awaited async/nested plugins, `cors()`, `rateLimit()`, `setErrorHandler()`, and `async` route handlers.
+
+---
+
 ## v4.3.1 (v4.x Production Preview)
 
 > **Maturity:** `v4.x production preview` — Core routing, parsing, plugin scoping,

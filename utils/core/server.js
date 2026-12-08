@@ -88,27 +88,28 @@ function server(options, port, host, callback) {
     http.IncomingMessage.prototype._vibeProtoInstalled = true;
   }
 
-  // Pre-compute everything we can
-  const useTrieMatching = options.routeCount > options.trieThreshold;
-  const staticRoutes = options.staticRoutes || new Map();
-  const interceptors = options.interceptors;
-  const hasInterceptors = interceptors && interceptors.length > 0;
-  const requestDecorators = options.requestDecorators;
-  const replyDecorators = options.replyDecorators;
-  const hasRequestDecorators =
-    requestDecorators && Object.keys(requestDecorators).length > 0;
-  const hasReplyDecorators =
-    replyDecorators && Object.keys(replyDecorators).length > 0;
-  const trie = options.trie;
-  const routes = options.routes;
+  function buildRequestListener() {
+    // Pre-compute everything we can after all async plugins finish registering.
+    const useTrieMatching = options.routeCount > options.trieThreshold;
+    const staticRoutes = options.staticRoutes || new Map();
+    const interceptors = options.interceptors;
+    const hasInterceptors = interceptors && interceptors.length > 0;
+    const requestDecorators = options.requestDecorators;
+    const replyDecorators = options.replyDecorators;
+    const hasRequestDecorators =
+      requestDecorators && Object.keys(requestDecorators).length > 0;
+    const hasReplyDecorators =
+      replyDecorators && Object.keys(replyDecorators).length > 0;
+    const trie = options.trie;
+    const routes = options.routes;
 
-  // Pre-compute decorator entries
-  const requestDecoratorEntries = hasRequestDecorators
-    ? Object.entries(requestDecorators)
-    : null;
-  const replyDecoratorEntries = hasReplyDecorators
-    ? Object.entries(replyDecorators)
-    : null;
+    // Pre-compute decorator entries
+    const requestDecoratorEntries = hasRequestDecorators
+      ? Object.entries(requestDecorators)
+      : null;
+    const replyDecoratorEntries = hasReplyDecorators
+      ? Object.entries(replyDecorators)
+      : null;
 
   // Inline interceptor runner (avoid function call overhead)
   async function runIntercept(intercept, req, res) {
@@ -378,33 +379,17 @@ function server(options, port, host, callback) {
     }
   }
 
+    return { reqListener, useTrieMatching, staticRoutes };
+  }
+
   let mainHost = host || "0.0.0.0";
   if (mainHost === "localhost") mainHost = "127.0.0.1";
 
-  const vibe_server = http.createServer(reqListener);
+  const vibe_server = http.createServer();
 
   if (options.gracefulShutdown) {
     registerGracefulShutdown(vibe_server);
   }
-
-  vibe_server.listen(port, mainHost, () => {
-    const address = vibe_server.address();
-    const boundPort = typeof address === "object" && address ? address.port : port;
-    getNetworkIP(mainHost, boundPort);
-
-    const strategy = useTrieMatching ? "Trie (O(log n))" : "Linear (O(n))";
-    options.logger.info(
-      {
-        strategy,
-        routeCount: options.routeCount,
-        staticRoutes: staticRoutes.size,
-        trieThreshold: options.trieThreshold,
-      },
-      "[VIBE] Route matching strategy initialized",
-    );
-
-    if (callback) callback();
-  });
 
   vibe_server.on("error", (err) => {
     if (err.code === "EADDRINUSE") {
@@ -413,6 +398,46 @@ function server(options, port, host, callback) {
       error(`Server error: \n${err.message}`);
     }
   });
+
+  function startListening() {
+    const { reqListener, useTrieMatching, staticRoutes } = buildRequestListener();
+    vibe_server.on("request", reqListener);
+
+    vibe_server.listen(port, mainHost, () => {
+      const address = vibe_server.address();
+      const boundPort = typeof address === "object" && address ? address.port : port;
+      getNetworkIP(mainHost, boundPort);
+
+      const strategy = useTrieMatching ? "Trie (O(log n))" : "Linear (O(n))";
+      options.logger.info(
+        {
+          strategy,
+          routeCount: options.routeCount,
+          staticRoutes: staticRoutes.size,
+          trieThreshold: options.trieThreshold,
+        },
+        "[VIBE] Route matching strategy initialized",
+      );
+
+      if (callback) callback();
+    });
+  }
+
+  const pending = options.pendingRegistrations;
+  if (pending && pending.size > 0) {
+    // Loop until nested un-awaited register() calls also settle before binding.
+    (async () => {
+      while (pending.size > 0) {
+        await Promise.all(Array.from(pending));
+      }
+    })()
+      .then(startListening)
+      .catch((err) => {
+        vibe_server.emit("error", err);
+      });
+  } else {
+    startListening();
+  }
 
   return vibe_server;
 }

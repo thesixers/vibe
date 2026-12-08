@@ -222,34 +222,36 @@ function parseMultipart(req, res, media, options, resolve, reject) {
   let settled = false;
   const activeWrites = /* @__PURE__ */ new Map();
   const createdFiles = /* @__PURE__ */ new Set();
-  const removeFile = (filePath, attempts = 4) => {
-    import_fs.default.unlink(filePath, () => {
-      if (attempts <= 0) return;
-      setTimeout(() => {
-        import_fs.default.access(filePath, import_fs.default.constants.F_OK, (accessErr) => {
-          if (!accessErr) removeFile(filePath, attempts - 1);
-        });
-      }, 5).unref();
-    });
-  };
+  const removeFile = (filePath) => new Promise((done) => {
+    import_fs.default.unlink(filePath, () => done());
+  });
   const cleanupFiles = () => {
-    for (const filePath of createdFiles) removeFile(filePath);
+    const tasks = [];
+    for (const filePath of createdFiles) tasks.push(removeFile(filePath));
     for (const { file, writeStream, filePath } of activeWrites.values()) {
-      file.unpipe(writeStream);
-      writeStream.once("close", () => removeFile(filePath));
-      writeStream.destroy();
-      file.resume();
-      removeFile(filePath);
+      tasks.push(
+        new Promise((done) => {
+          const unlink = () => removeFile(filePath).then(done);
+          file.unpipe(writeStream);
+          file.resume();
+          if (writeStream.closed) {
+            unlink();
+            return;
+          }
+          writeStream.once("close", unlink);
+          writeStream.destroy();
+        })
+      );
     }
     activeWrites.clear();
+    return Promise.all(tasks);
   };
   const rejectNow = (err) => {
     if (settled) return;
     settled = true;
-    cleanupFiles();
-    req.unpipe(bb);
+    if (bb) req.unpipe(bb);
     req.resume();
-    reject(err);
+    cleanupFiles().finally(() => reject(err));
   };
   const checkComplete = () => {
     if (!settled && busboyFinished && pendingWrites === 0) {
@@ -328,10 +330,6 @@ function parseMultipart(req, res, media, options, resolve, reject) {
       const err = new Error(
         `File '${filename}' exceeds max size of ${media.maxSize || 10 * 1024 * 1024} bytes`
       );
-      file.unpipe(writeStream);
-      writeStream.destroy();
-      file.resume();
-      removeFile(filePath);
       rejectNow(err);
     });
     file.on("error", (err) => {
@@ -848,237 +846,224 @@ function server(options, port, host, callback) {
     });
     import_http.default.IncomingMessage.prototype._vibeProtoInstalled = true;
   }
-  const useTrieMatching = options.routeCount > options.trieThreshold;
-  const staticRoutes = options.staticRoutes || /* @__PURE__ */ new Map();
-  const interceptors = options.interceptors;
-  const hasInterceptors = interceptors && interceptors.length > 0;
-  const requestDecorators = options.requestDecorators;
-  const replyDecorators = options.replyDecorators;
-  const hasRequestDecorators = requestDecorators && Object.keys(requestDecorators).length > 0;
-  const hasReplyDecorators = replyDecorators && Object.keys(replyDecorators).length > 0;
-  const trie = options.trie;
-  const routes = options.routes;
-  const requestDecoratorEntries = hasRequestDecorators ? Object.entries(requestDecorators) : null;
-  const replyDecoratorEntries = hasReplyDecorators ? Object.entries(replyDecorators) : null;
-  async function runIntercept(intercept, req, res) {
-    if (!intercept) return true;
-    if (Array.isArray(intercept)) {
-      for (let i = 0; i < intercept.length; i++) {
-        await intercept[i](req, res);
-        if (res.writableEnded) return false;
-      }
-    } else {
-      await intercept(req, res);
-      if (res.writableEnded) return false;
-    }
-    return true;
-  }
-  function linearMatch(method, url) {
-    let bestMatch = null;
-    let bestPriority = null;
-    for (let i = 0, len = routes.length; i < len; i++) {
-      const route = routes[i];
-      if (route.method !== method || route.isStatic) continue;
-      const result = route.pathRegex.exec(url);
-      if (result) {
-        const priority = route._matchPriority || EMPTY_PARAMS;
-        let isMoreSpecific = bestMatch === null;
-        if (!isMoreSpecific) {
-          for (let j = 0; j < priority.length; j++) {
-            if (priority[j] === bestPriority[j]) continue;
-            isMoreSpecific = priority[j] > bestPriority[j];
-            break;
-          }
-          if (!isMoreSpecific && priority.length === bestPriority.length) {
-            let prioritiesEqual = true;
-            for (let j = 0; j < priority.length; j++) {
-              if (priority[j] !== bestPriority[j]) {
-                prioritiesEqual = false;
-                break;
-              }
-            }
-            isMoreSpecific = prioritiesEqual;
-          }
-        }
-        if (isMoreSpecific) {
-          bestMatch = { route, params: result.groups || EMPTY_PARAMS };
-          bestPriority = priority;
-        }
-      }
-    }
-    return bestMatch;
-  }
-  function reqListener(req, res) {
-    req._vibeLogger = options.logger;
-    req._vibeGenReqId = options.genReqId;
-    if (options.loggerConfig && options.loggerConfig.lifecycle) {
-      req.startTime = Date.now();
-      const sender = req.headers["x-forwarded-for"]?.split(",")[0]?.trim() || req.headers["x-real-ip"] || req.socket.remoteAddress || "unknown";
-      req.log.info(
-        { type: "req", url: req.url, method: req.method, sender },
-        "Incoming request"
-      );
-      res.on("finish", () => {
-        req.log.info(
-          {
-            type: "res",
-            statusCode: res.statusCode,
-            responseTimeMs: Date.now() - req.startTime
-          },
-          "Request completed"
-        );
-      });
-    }
-    const url = req.url;
-    const qIdx = url.indexOf("?");
-    const pathname = qIdx < 0 ? url : url.slice(0, qIdx);
-    req._qIdx = qIdx;
-    req._rawUrl = url;
-    req._parsedQuery = void 0;
-    req.url = pathname;
-    req.ip = req.headers["x-forwarded-for"]?.split(",")[0]?.trim() || req.headers["x-real-ip"] || req.socket.remoteAddress;
-    res._vibeOptions = options;
-    if (requestDecoratorEntries) {
-      for (let i = 0; i < requestDecoratorEntries.length; i++) {
-        const e = requestDecoratorEntries[i];
-        req[e[0]] = typeof e[1] === "function" ? e[1]() : e[1];
-      }
-    }
-    if (replyDecoratorEntries) {
-      for (let i = 0; i < replyDecoratorEntries.length; i++) {
-        const e = replyDecoratorEntries[i];
-        res[e[0]] = typeof e[1] === "function" ? e[1]() : e[1];
-      }
-    }
-    if (!hasInterceptors && req.method === "GET") {
-      const routeKey = "GET" + pathname;
-      const staticMatch = staticRoutes.get(routeKey);
-      if (staticMatch && !staticMatch.intercept) {
-        req.params = EMPTY_PARAMS;
-        if (staticMatch._handlerType === 2) {
-          const pb = staticMatch._prebuilt;
-          const c = pb.charCodeAt(0);
-          if (c === 123 || c === 91) {
-            res.writeHead(200, JSON_HEADERS);
-          } else {
-            res.writeHead(200, TEXT_HEADERS);
-          }
-          res.end(pb);
-          return;
-        }
-        const handler = staticMatch.handler;
-        const serialize = staticMatch.serialize;
-        try {
-          const result = handler(req, res);
-          if (result !== void 0 && !res.writableEnded) {
-            if (result && typeof result.then === "function") {
-              result.then((val) => {
-                if (val instanceof Error) {
-                  return options.errorHandler(val, req, res);
-                }
-                if (val !== void 0 && !res.writableEnded) {
-                  res.writeHead(200, JSON_HEADERS);
-                  res.end(serialize ? serialize(val) : JSON.stringify(val));
-                }
-              }).catch((err) => options.errorHandler(err, req, res));
-            } else if (typeof result === "object" && result !== null) {
-              if (result instanceof Error) {
-                return options.errorHandler(result, req, res);
-              }
-              res.writeHead(200, JSON_HEADERS);
-              res.end(serialize ? serialize(result) : JSON.stringify(result));
-            } else {
-              res.writeHead(200, TEXT_HEADERS);
-              res.end(String(result));
-            }
-          }
-        } catch (err) {
-          options.errorHandler(err, req, res);
-        }
-        return;
-      }
-    }
-    handleRequest(req, res, pathname);
-  }
-  async function handleRequest(req, res, pathname) {
-    if (hasInterceptors) {
-      if (!await runIntercept(interceptors, req, res)) return;
-    }
-    const routeKey = req.method + pathname;
-    let match = staticRoutes.get(routeKey);
-    if (match) {
-      match = { route: match, params: EMPTY_PARAMS };
-    } else if (useTrieMatching) {
-      match = trie.match(req.method, pathname);
-    } else {
-      match = linearMatch(req.method, pathname);
-    }
-    if (!match) {
-      res.writeHead(404, TEXT_HEADERS);
-      res.end(NOT_FOUND_BODY);
-      return;
-    }
-    const { route, params } = match;
-    const { handler, intercept, media, serialize } = route;
-    try {
-      const method = req.method;
-      if (media || method !== "GET" && method !== "HEAD") {
-        await bodyParser(req, res, media, options);
-      }
-      req.params = params;
-      if (intercept) {
-        if (!await runIntercept(intercept, req, res)) return;
-      }
-      if (typeof handler === "function") {
-        const result = await handler(req, res);
-        if (result instanceof Error) {
-          return options.errorHandler(result, req, res);
-        }
-        if (result !== void 0 && !res.writableEnded) {
-          if (serialize) {
-            res.writeHead(200, JSON_HEADERS);
-            res.end(serialize(result));
-          } else {
-            res.writeHead(200, JSON_HEADERS);
-            res.end(JSON.stringify(result));
-          }
-        }
-      } else if (isSendAble(handler)) {
-        if (serialize && typeof handler === "object" && handler !== null) {
-          res.writeHead(200, JSON_HEADERS);
-          res.end(serialize(handler));
-        } else {
-          res.send(handler);
+  function buildRequestListener() {
+    const useTrieMatching = options.routeCount > options.trieThreshold;
+    const staticRoutes = options.staticRoutes || /* @__PURE__ */ new Map();
+    const interceptors = options.interceptors;
+    const hasInterceptors = interceptors && interceptors.length > 0;
+    const requestDecorators = options.requestDecorators;
+    const replyDecorators = options.replyDecorators;
+    const hasRequestDecorators = requestDecorators && Object.keys(requestDecorators).length > 0;
+    const hasReplyDecorators = replyDecorators && Object.keys(replyDecorators).length > 0;
+    const trie = options.trie;
+    const routes = options.routes;
+    const requestDecoratorEntries = hasRequestDecorators ? Object.entries(requestDecorators) : null;
+    const replyDecoratorEntries = hasReplyDecorators ? Object.entries(replyDecorators) : null;
+    async function runIntercept(intercept, req, res) {
+      if (!intercept) return true;
+      if (Array.isArray(intercept)) {
+        for (let i = 0; i < intercept.length; i++) {
+          await intercept[i](req, res);
+          if (res.writableEnded) return false;
         }
       } else {
-        throw new Error("Invalid handler type");
+        await intercept(req, res);
+        if (res.writableEnded) return false;
       }
-    } catch (err) {
-      options.errorHandler(err, req, res);
+      return true;
     }
+    function linearMatch(method, url) {
+      let bestMatch = null;
+      let bestPriority = null;
+      for (let i = 0, len = routes.length; i < len; i++) {
+        const route = routes[i];
+        if (route.method !== method || route.isStatic) continue;
+        const result = route.pathRegex.exec(url);
+        if (result) {
+          const priority = route._matchPriority || EMPTY_PARAMS;
+          let isMoreSpecific = bestMatch === null;
+          if (!isMoreSpecific) {
+            for (let j = 0; j < priority.length; j++) {
+              if (priority[j] === bestPriority[j]) continue;
+              isMoreSpecific = priority[j] > bestPriority[j];
+              break;
+            }
+            if (!isMoreSpecific && priority.length === bestPriority.length) {
+              let prioritiesEqual = true;
+              for (let j = 0; j < priority.length; j++) {
+                if (priority[j] !== bestPriority[j]) {
+                  prioritiesEqual = false;
+                  break;
+                }
+              }
+              isMoreSpecific = prioritiesEqual;
+            }
+          }
+          if (isMoreSpecific) {
+            bestMatch = { route, params: result.groups || EMPTY_PARAMS };
+            bestPriority = priority;
+          }
+        }
+      }
+      return bestMatch;
+    }
+    function reqListener(req, res) {
+      req._vibeLogger = options.logger;
+      req._vibeGenReqId = options.genReqId;
+      if (options.loggerConfig && options.loggerConfig.lifecycle) {
+        req.startTime = Date.now();
+        const sender = req.headers["x-forwarded-for"]?.split(",")[0]?.trim() || req.headers["x-real-ip"] || req.socket.remoteAddress || "unknown";
+        req.log.info(
+          { type: "req", url: req.url, method: req.method, sender },
+          "Incoming request"
+        );
+        res.on("finish", () => {
+          req.log.info(
+            {
+              type: "res",
+              statusCode: res.statusCode,
+              responseTimeMs: Date.now() - req.startTime
+            },
+            "Request completed"
+          );
+        });
+      }
+      const url = req.url;
+      const qIdx = url.indexOf("?");
+      const pathname = qIdx < 0 ? url : url.slice(0, qIdx);
+      req._qIdx = qIdx;
+      req._rawUrl = url;
+      req._parsedQuery = void 0;
+      req.url = pathname;
+      req.ip = req.headers["x-forwarded-for"]?.split(",")[0]?.trim() || req.headers["x-real-ip"] || req.socket.remoteAddress;
+      res._vibeOptions = options;
+      if (requestDecoratorEntries) {
+        for (let i = 0; i < requestDecoratorEntries.length; i++) {
+          const e = requestDecoratorEntries[i];
+          req[e[0]] = typeof e[1] === "function" ? e[1]() : e[1];
+        }
+      }
+      if (replyDecoratorEntries) {
+        for (let i = 0; i < replyDecoratorEntries.length; i++) {
+          const e = replyDecoratorEntries[i];
+          res[e[0]] = typeof e[1] === "function" ? e[1]() : e[1];
+        }
+      }
+      if (!hasInterceptors && req.method === "GET") {
+        const routeKey = "GET" + pathname;
+        const staticMatch = staticRoutes.get(routeKey);
+        if (staticMatch && !staticMatch.intercept) {
+          req.params = EMPTY_PARAMS;
+          if (staticMatch._handlerType === 2) {
+            const pb = staticMatch._prebuilt;
+            const c = pb.charCodeAt(0);
+            if (c === 123 || c === 91) {
+              res.writeHead(200, JSON_HEADERS);
+            } else {
+              res.writeHead(200, TEXT_HEADERS);
+            }
+            res.end(pb);
+            return;
+          }
+          const handler = staticMatch.handler;
+          const serialize = staticMatch.serialize;
+          try {
+            const result = handler(req, res);
+            if (result !== void 0 && !res.writableEnded) {
+              if (result && typeof result.then === "function") {
+                result.then((val) => {
+                  if (val instanceof Error) {
+                    return options.errorHandler(val, req, res);
+                  }
+                  if (val !== void 0 && !res.writableEnded) {
+                    res.writeHead(200, JSON_HEADERS);
+                    res.end(serialize ? serialize(val) : JSON.stringify(val));
+                  }
+                }).catch((err) => options.errorHandler(err, req, res));
+              } else if (typeof result === "object" && result !== null) {
+                if (result instanceof Error) {
+                  return options.errorHandler(result, req, res);
+                }
+                res.writeHead(200, JSON_HEADERS);
+                res.end(serialize ? serialize(result) : JSON.stringify(result));
+              } else {
+                res.writeHead(200, TEXT_HEADERS);
+                res.end(String(result));
+              }
+            }
+          } catch (err) {
+            options.errorHandler(err, req, res);
+          }
+          return;
+        }
+      }
+      handleRequest(req, res, pathname);
+    }
+    async function handleRequest(req, res, pathname) {
+      if (hasInterceptors) {
+        if (!await runIntercept(interceptors, req, res)) return;
+      }
+      const routeKey = req.method + pathname;
+      let match = staticRoutes.get(routeKey);
+      if (match) {
+        match = { route: match, params: EMPTY_PARAMS };
+      } else if (useTrieMatching) {
+        match = trie.match(req.method, pathname);
+      } else {
+        match = linearMatch(req.method, pathname);
+      }
+      if (!match) {
+        res.writeHead(404, TEXT_HEADERS);
+        res.end(NOT_FOUND_BODY);
+        return;
+      }
+      const { route, params } = match;
+      const { handler, intercept, media, serialize } = route;
+      try {
+        const method = req.method;
+        if (media || method !== "GET" && method !== "HEAD") {
+          await bodyParser(req, res, media, options);
+        }
+        req.params = params;
+        if (intercept) {
+          if (!await runIntercept(intercept, req, res)) return;
+        }
+        if (typeof handler === "function") {
+          const result = await handler(req, res);
+          if (result instanceof Error) {
+            return options.errorHandler(result, req, res);
+          }
+          if (result !== void 0 && !res.writableEnded) {
+            if (serialize) {
+              res.writeHead(200, JSON_HEADERS);
+              res.end(serialize(result));
+            } else {
+              res.writeHead(200, JSON_HEADERS);
+              res.end(JSON.stringify(result));
+            }
+          }
+        } else if (isSendAble(handler)) {
+          if (serialize && typeof handler === "object" && handler !== null) {
+            res.writeHead(200, JSON_HEADERS);
+            res.end(serialize(handler));
+          } else {
+            res.send(handler);
+          }
+        } else {
+          throw new Error("Invalid handler type");
+        }
+      } catch (err) {
+        options.errorHandler(err, req, res);
+      }
+    }
+    return { reqListener, useTrieMatching, staticRoutes };
   }
   let mainHost = host || "0.0.0.0";
   if (mainHost === "localhost") mainHost = "127.0.0.1";
-  const vibe_server = import_http.default.createServer(reqListener);
+  const vibe_server = import_http.default.createServer();
   if (options.gracefulShutdown) {
     registerGracefulShutdown(vibe_server);
   }
-  vibe_server.listen(port, mainHost, () => {
-    const address = vibe_server.address();
-    const boundPort = typeof address === "object" && address ? address.port : port;
-    getNetworkIP(mainHost, boundPort);
-    const strategy = useTrieMatching ? "Trie (O(log n))" : "Linear (O(n))";
-    options.logger.info(
-      {
-        strategy,
-        routeCount: options.routeCount,
-        staticRoutes: staticRoutes.size,
-        trieThreshold: options.trieThreshold
-      },
-      "[VIBE] Route matching strategy initialized"
-    );
-    if (callback) callback();
-  });
   vibe_server.on("error", (err) => {
     if (err.code === "EADDRINUSE") {
       error(`Port ${port} is already in use! 
@@ -1088,6 +1073,38 @@ ${err.message}`);
 ${err.message}`);
     }
   });
+  function startListening() {
+    const { reqListener, useTrieMatching, staticRoutes } = buildRequestListener();
+    vibe_server.on("request", reqListener);
+    vibe_server.listen(port, mainHost, () => {
+      const address = vibe_server.address();
+      const boundPort = typeof address === "object" && address ? address.port : port;
+      getNetworkIP(mainHost, boundPort);
+      const strategy = useTrieMatching ? "Trie (O(log n))" : "Linear (O(n))";
+      options.logger.info(
+        {
+          strategy,
+          routeCount: options.routeCount,
+          staticRoutes: staticRoutes.size,
+          trieThreshold: options.trieThreshold
+        },
+        "[VIBE] Route matching strategy initialized"
+      );
+      if (callback) callback();
+    });
+  }
+  const pending = options.pendingRegistrations;
+  if (pending && pending.size > 0) {
+    (async () => {
+      while (pending.size > 0) {
+        await Promise.all(Array.from(pending));
+      }
+    })().then(startListening).catch((err) => {
+      vibe_server.emit("error", err);
+    });
+  } else {
+    startListening();
+  }
   return vibe_server;
 }
 var server_default = server;
@@ -2222,7 +2239,8 @@ var vibe = (config = {}) => {
     errorHandler: handleError,
     genReqId: config.genReqId,
     maxJsonSize: config.maxJsonSize,
-    gracefulShutdown: config.gracefulShutdown !== false
+    gracefulShutdown: config.gracefulShutdown !== false,
+    pendingRegistrations: /* @__PURE__ */ new Set()
   };
   function _addRoute(route) {
     const existingIndex = routes.findIndex(
@@ -2377,10 +2395,10 @@ var vibe = (config = {}) => {
     }
     return server_default(options, Number(port), host, callback);
   }
-  async function register(fn, opts = {}) {
+  function register(fn, opts = {}) {
     return registerPlugin(fn, opts, "");
   }
-  async function registerPlugin(fn, opts, parentPrefix) {
+  function registerPlugin(fn, opts, parentPrefix) {
     const prefix = parentPrefix + (opts.prefix || "");
     const route = (method) => (path3, a, b) => registerRoute(method, path3, a, b, prefix);
     const scopedApp = {
@@ -2407,7 +2425,15 @@ var vibe = (config = {}) => {
       // Expose decorators
       ...options.decorators
     };
-    await fn(scopedApp, opts);
+    const registration = (async () => {
+      await fn(scopedApp, opts);
+    })();
+    options.pendingRegistrations.add(registration);
+    registration.then(
+      () => options.pendingRegistrations.delete(registration),
+      () => options.pendingRegistrations.delete(registration)
+    );
+    return registration;
   }
   function include(prefixOrFunc, maybeFunc) {
     if (typeof prefixOrFunc === "function") {

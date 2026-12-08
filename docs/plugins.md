@@ -74,7 +74,10 @@ await app.register(
 ```
 
 `app.register()` resolves when its plugin function resolves, and rejects if the
-plugin throws or rejects.
+plugin throws or rejects. `app.listen()` also waits for any pending
+`app.register()` calls (including nested plugins) to settle before binding the
+port, so `await` on every `app.register()` call is optional unless you need to
+handle errors or inspect `app.logRoutes()` before `app.listen()`.
 
 ## Interceptors in Plugins
 

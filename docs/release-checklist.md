@@ -54,7 +54,7 @@ release of `vibe-gx`.
 - [ ] Confirm `RELEASES.md` documents the release version, `v4.x production preview` maturity label, compatibility statement, fixes, breaking changes, and known limitations.
 - [ ] Generate and archive a tagged benchmark report outside source control:
   ```bash
-  npm run benchmark -- --json benchmarks/results/v4.3.1.json
+  npm run benchmark -- --json benchmarks/results/v4.3.2.json
   ```
-- [ ] Create and push the matching git tag (`git tag -a v4.3.1 -m "v4.3.1"`).
+- [ ] Create and push the matching git tag (`git tag -a v4.3.2 -m "v4.3.2"`).
 

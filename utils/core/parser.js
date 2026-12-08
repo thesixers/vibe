@@ -63,40 +63,40 @@ function parseMultipart(req, res, media, options, resolve, reject) {
   const activeWrites = new Map();
   const createdFiles = new Set();
 
-  const removeFile = (filePath, attempts = 4) => {
-    fs.unlink(filePath, () => {
-      // A write stream can create its path just after an early unlink attempt.
-      // Briefly retry existence checks to cover that open/create race.
-      if (attempts <= 0) return;
-      setTimeout(() => {
-        fs.access(filePath, fs.constants.F_OK, (accessErr) => {
-          if (!accessErr) removeFile(filePath, attempts - 1);
-        });
-      }, 5).unref();
+  const removeFile = (filePath) =>
+    new Promise((done) => {
+      fs.unlink(filePath, () => done());
     });
-  };
 
   const cleanupFiles = () => {
-    for (const filePath of createdFiles) removeFile(filePath);
+    const tasks = [];
+    for (const filePath of createdFiles) tasks.push(removeFile(filePath));
     for (const { file, writeStream, filePath } of activeWrites.values()) {
-      file.unpipe(writeStream);
-      // createWriteStream may not have opened the file yet. Retry deletion
-      // after close so a delayed open cannot leave a partial upload behind.
-      writeStream.once("close", () => removeFile(filePath));
-      writeStream.destroy();
-      file.resume();
-      removeFile(filePath);
+      tasks.push(
+        new Promise((done) => {
+          const unlink = () => removeFile(filePath).then(done);
+          file.unpipe(writeStream);
+          file.resume();
+          if (writeStream.closed) {
+            unlink();
+            return;
+          }
+          // Wait for close so delayed fs.open cannot leave a partial upload behind.
+          writeStream.once("close", unlink);
+          writeStream.destroy();
+        }),
+      );
     }
     activeWrites.clear();
+    return Promise.all(tasks);
   };
 
   const rejectNow = (err) => {
     if (settled) return;
     settled = true;
-    cleanupFiles();
-    req.unpipe(bb);
+    if (bb) req.unpipe(bb);
     req.resume();
-    reject(err);
+    cleanupFiles().finally(() => reject(err));
   };
 
   const checkComplete = () => {
@@ -202,10 +202,6 @@ function parseMultipart(req, res, media, options, resolve, reject) {
       const err = new Error(
         `File '${filename}' exceeds max size of ${media.maxSize || 10 * 1024 * 1024} bytes`,
       );
-      file.unpipe(writeStream);
-      writeStream.destroy();
-      file.resume();
-      removeFile(filePath);
       rejectNow(err);
     });
 

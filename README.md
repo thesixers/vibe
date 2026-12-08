@@ -10,7 +10,7 @@ body parsing (`busboy`), response caching, rate limiting, structured logging,
 and clustering utilities.
 
 > **Status: v4.x Production Preview**
-> Vibe `4.3.1` is a production-preview release for early-adopter evaluation.
+> Vibe `4.3.2` is a production-preview release for early-adopter evaluation.
 > Core routing, parsing, plugin prefix isolation, and shutdown behavior are
 > backed by unit and HTTP integration tests; see
 > [Release Notes](./RELEASES.md) and the
